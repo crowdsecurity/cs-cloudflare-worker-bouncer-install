@@ -11,14 +11,12 @@ export interface L3AccountStatus {
   accountName: string;
   workerDeployed: boolean;
   kvNamespaceId: string | null;
-  d1DatabaseId: string | null;
-  /** null = not checked / undetermined (e.g. no D1 database bound yet) */
-  d1TableExists: boolean | null;
   lapiUrl: string | null;
-  ipListPrefix: string;
-  ipListBatchSize: number;
-  matchingLists: IpListInfo[];
-  /** Every IP-kind list on the account, regardless of name — lets the UI show what exists without a round-trip per prefix change. */
+  ipListName: string;
+  ipListMaxItemsPerList: number;
+  /** The single managed list (matched by exact name), or null if it doesn't exist yet. */
+  managedList: IpListInfo | null;
+  /** Every IP-kind list on the account, regardless of name — lets the UI show what exists and help pick a free name. */
   allLists: IpListInfo[];
 }
 

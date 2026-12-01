@@ -15,12 +15,10 @@ type L3AccountStatus = {
   accountName: string;
   workerDeployed: boolean;
   kvNamespaceId: string | null;
-  d1DatabaseId: string | null;
-  d1TableExists: boolean | null;
   lapiUrl: string | null;
-  ipListPrefix: string;
-  ipListBatchSize: number;
-  matchingLists: IpListInfo[];
+  ipListName: string;
+  ipListMaxItemsPerList: number;
+  managedList: IpListInfo | null;
   allLists: IpListInfo[];
 };
 
@@ -29,26 +27,8 @@ type ConsistencyCheckResult = {
   checks: Array<{ name: string; pass: boolean; detail?: string }>;
 };
 
-const DEFAULT_PREFIX = "crowdsec_";
-const DEFAULT_BATCH_SIZE = 10000;
-
-// ─── L3 Sync Worker section ──────────────────────────────────────────────────
-
-/**
- * Suggest the next sequential suffix (00, 01, 02, ...) for a given prefix,
- * based on existing list names that already follow that pattern.
- */
-function suggestNextListSuffix(allLists: IpListInfo[], prefix: string): string {
-  const used = new Set<number>();
-  const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\d{2,})$`);
-  for (const l of allLists) {
-    const m = re.exec(l.name);
-    if (m) used.add(parseInt(m[1], 10));
-  }
-  let n = 0;
-  while (used.has(n)) n++;
-  return String(n).padStart(2, "0");
-}
+const DEFAULT_LIST_NAME = "cs_list";
+const DEFAULT_MAX_ITEMS_PER_LIST = 10000;
 
 function InfoTooltip({ text }: { text: string }) {
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
@@ -78,6 +58,26 @@ function InfoTooltip({ text }: { text: string }) {
   );
 }
 
+// ─── Experimental / rate-limit warning banner ────────────────────────────────
+
+function ExperimentalWarningBanner() {
+  return (
+    <div style={{
+      margin: "12px 18px 0", padding: "10px 12px", borderRadius: 5,
+      background: T.redBg, border: `1px solid ${T.redBd}`,
+      fontSize: 11, color: T.textMid, lineHeight: 1.55,
+    }}>
+      <strong style={{ color: T.red }}>⚠ Experimental.</strong> Layer 3/4 support is new and still evolving.
+      Cloudflare's IP List API has its own rate limits (item-modification quota per time window, plus
+      general API request limits) — a misconfigured batch size or a very high-churn decision stream can
+      burn through those limits quickly. Keep the batch size conservative, watch your Cloudflare dashboard
+      for 429s, and avoid running this alongside other heavy automation against the same account's Lists API.
+    </div>
+  );
+}
+
+// ─── L3 Sync Worker section ──────────────────────────────────────────────────
+
 function L3WorkerSection({
   status, loading, token, accountId, onRefresh,
 }: {
@@ -92,8 +92,8 @@ function L3WorkerSection({
   const [showKey, setShowKey] = useState(false);
   const [lapiUrl, setLapiUrl] = useState("");
   const [lapiKey, setLapiKey] = useState("");
-  const [ipListPrefix, setIpListPrefix] = useState(DEFAULT_PREFIX);
-  const [ipListBatchSize, setIpListBatchSize] = useState(DEFAULT_BATCH_SIZE);
+  const [ipListName, setIpListName] = useState(DEFAULT_LIST_NAME);
+  const [ipListMaxItemsPerList, setIpListMaxItemsPerList] = useState(DEFAULT_MAX_ITEMS_PER_LIST);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showUninstallConfirm, setShowUninstallConfirm] = useState(false);
@@ -101,6 +101,8 @@ function L3WorkerSection({
   const [progress, setProgress] = useState<ProgressMsg[]>([]);
   const [busy, setBusy] = useState(false);
   const progressId = useRef(0);
+  const [checkResult, setCheckResult] = useState<ConsistencyCheckResult | null>(null);
+  const [runningCheck, setRunningCheck] = useState(false);
 
   const didAutoOpen = useRef(false);
   if (!loading && !didAutoOpen.current) {
@@ -114,8 +116,8 @@ function L3WorkerSection({
     prevDeployed.current = true;
     Promise.resolve().then(() => {
       setLapiUrl(status.lapiUrl ?? "");
-      setIpListPrefix(status.ipListPrefix);
-      setIpListBatchSize(status.ipListBatchSize);
+      setIpListName(status.ipListName);
+      setIpListMaxItemsPerList(status.ipListMaxItemsPerList);
       setEditing(false);
     });
   }
@@ -129,11 +131,11 @@ function L3WorkerSection({
 
   // Per-field dirty flags — drive both the border highlight and the partial
   // update payload (only changed fields are sent; see handleSaveSettings).
-  const urlDirty    = editing && isDeployed && lapiUrl.trim() !== (status?.lapiUrl ?? "");
-  const keyDirty    = editing && isDeployed && lapiKey.trim() !== "";
-  const prefixDirty = editing && isDeployed && ipListPrefix.trim() !== status?.ipListPrefix;
-  const batchDirty  = editing && isDeployed && ipListBatchSize !== status?.ipListBatchSize;
-  const isDirty = urlDirty || keyDirty || prefixDirty || batchDirty;
+  const urlDirty  = editing && isDeployed && lapiUrl.trim() !== (status?.lapiUrl ?? "");
+  const keyDirty  = editing && isDeployed && lapiKey.trim() !== "";
+  const nameDirty = editing && isDeployed && ipListName.trim() !== status?.ipListName;
+  const maxDirty  = editing && isDeployed && ipListMaxItemsPerList !== status?.ipListMaxItemsPerList;
+  const isDirty = urlDirty || keyDirty || nameDirty || maxDirty;
 
   async function handleInstall() {
     if (!accountId || !lapiUrl.trim() || !lapiKey.trim()) return;
@@ -143,8 +145,8 @@ function L3WorkerSection({
       await runWs({
         op: "install_l3_worker", token, accountId,
         crowdsecApiUrl: lapiUrl.trim(), crowdsecApiKey: lapiKey.trim(),
-        ipListPrefix: ipListPrefix.trim() || DEFAULT_PREFIX,
-        ipListBatchSize: ipListBatchSize || DEFAULT_BATCH_SIZE,
+        ipListName: ipListName.trim() || DEFAULT_LIST_NAME,
+        ipListMaxItemsPerList: ipListMaxItemsPerList || DEFAULT_MAX_ITEMS_PER_LIST,
       }, addProgress);
       onRefresh();
     } catch (err: unknown) {
@@ -170,10 +172,10 @@ function L3WorkerSection({
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           accountId,
-          ...(urlDirty    && { lapiUrl: lapiUrl.trim() }),
-          ...(keyDirty    && { lapiKey: lapiKey.trim() }),
-          ...(prefixDirty && { ipListPrefix: ipListPrefix.trim() }),
-          ...(batchDirty  && { ipListBatchSize }),
+          ...(urlDirty  && { lapiUrl: lapiUrl.trim() }),
+          ...(keyDirty  && { lapiKey: lapiKey.trim() }),
+          ...(nameDirty && { ipListName: ipListName.trim() }),
+          ...(maxDirty  && { ipListMaxItemsPerList }),
         }),
       });
       const data = await res.json() as { ok?: boolean; error?: string };
@@ -204,6 +206,24 @@ function L3WorkerSection({
     }
   }
 
+  async function handleRunCheck() {
+    if (!accountId) return;
+    setRunningCheck(true);
+    setCheckResult(null);
+    try {
+      const res = await fetch(`/l3-consistency-check?accountId=${encodeURIComponent(accountId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json() as ConsistencyCheckResult & { error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      setCheckResult(data);
+    } catch (err: unknown) {
+      setCheckResult({ ok: false, checks: [{ name: "Consistency check", pass: false, detail: err instanceof Error ? err.message : "Failed" }] });
+    } finally {
+      setRunningCheck(false);
+    }
+  }
+
   return (
     <div style={{ borderBottom: `1px solid ${T.border}` }}>
       <SectionHeader
@@ -214,7 +234,7 @@ function L3WorkerSection({
 
       <div style={{
         overflow: "hidden",
-        maxHeight: open ? "560px" : "0px",
+        maxHeight: open ? "900px" : "0px",
         transition: open ? "max-height 0.3s ease" : "max-height 0.2s ease",
       }}>
         <div style={{ padding: "2px 18px 16px" }}>
@@ -237,7 +257,7 @@ function L3WorkerSection({
                     {status?.lapiUrl}
                   </div>
                   <div style={{ fontSize: 10.5, color: T.textMute }}>
-                    prefix <code>{status?.ipListPrefix}</code> · batch size {status?.ipListBatchSize.toLocaleString()}
+                    list <code>{status?.ipListName}</code> · max {status?.ipListMaxItemsPerList.toLocaleString()} items
                   </div>
                 </div>
                 <button
@@ -272,8 +292,8 @@ function L3WorkerSection({
               {!isDeployed && (
                 <div style={{ marginBottom: 10, fontSize: 11, color: T.textMute, lineHeight: 1.5 }}>
                   Deploys an independent sync worker (<code>crowdsec-decisions-l3-sync-worker</code>) that
-                  fills Cloudflare IP Lists with CrowdSec decisions, using a dedicated KV namespace and D1
-                  database. Runs account-wide — no per-zone binding needed.
+                  fills a single Cloudflare IP List with CrowdSec decisions, using a dedicated KV namespace
+                  for its own sync state. Runs account-wide — no per-zone binding needed.
                 </div>
               )}
               {editing && (
@@ -317,56 +337,49 @@ function L3WorkerSection({
                 </div>
               </div>
 
-              <div style={{ display: "flex", gap: 10, marginBottom: 6 }}>
+              <div style={{ display: "flex", gap: 10, marginBottom: 12 }}>
                 <div style={{ flex: 1 }}>
-                  <label style={{ ...labelStyle, display: "block", marginBottom: 5 }}>IP List Prefix</label>
+                  <label style={{ ...labelStyle, display: "block", marginBottom: 5 }}>IP List Name</label>
                   <input
-                    value={ipListPrefix}
-                    onChange={(e) => setIpListPrefix((e.target as HTMLInputElement).value)}
-                    placeholder={DEFAULT_PREFIX}
-                    style={{ ...inputStyle, fontFamily: "'JetBrains Mono',monospace", borderColor: prefixDirty ? T.orangeBd : T.border }}
+                    value={ipListName}
+                    onChange={(e) => setIpListName((e.target as HTMLInputElement).value)}
+                    placeholder={DEFAULT_LIST_NAME}
+                    style={{ ...inputStyle, fontFamily: "'JetBrains Mono',monospace", borderColor: nameDirty ? T.orangeBd : T.border }}
                   />
                 </div>
                 <div style={{ flex: 1 }}>
                   <label style={{ ...labelStyle, display: "flex", alignItems: "center", gap: 5, marginBottom: 5 }}>
-                    IPs per Sync Tick
-                    <InfoTooltip text="How many IPs the worker processes per sync tick. On Cloudflare's free tier, an IP List is capped at 10,000 items — one list is enough at the default. Raise this only on a paying account, where more/larger lists are usable." />
+                    Max Items per List
+                    <InfoTooltip text="Upper bound on how many IPs the worker will push into this list. Keep this conservative — Cloudflare's IP Lists API has its own rate/quota limits, and a very large list increases the risk of hitting them. Raise only once you've confirmed your account's headroom." />
                   </label>
                   <input
                     type="number"
-                    value={ipListBatchSize}
-                    onChange={(e) => setIpListBatchSize(parseInt((e.target as HTMLInputElement).value, 10) || 0)}
-                    style={{ ...inputStyle, borderColor: batchDirty ? T.orangeBd : T.border }}
+                    value={ipListMaxItemsPerList}
+                    onChange={(e) => setIpListMaxItemsPerList(parseInt((e.target as HTMLInputElement).value, 10) || 0)}
+                    style={{ ...inputStyle, borderColor: maxDirty ? T.orangeBd : T.border }}
                   />
                 </div>
               </div>
 
-              {/* Live preview of lists matching the prefix being typed, with sequential-suffix autocomplete */}
+              {/* Live preview: does a list with this exact name already exist? */}
               {(() => {
                 const allLists = status?.allLists ?? [];
-                const typedPrefix = ipListPrefix.trim() || DEFAULT_PREFIX;
-                const liveMatches = allLists.filter((l) => l.name.startsWith(typedPrefix));
-                const suggestedSuffix = suggestNextListSuffix(allLists, typedPrefix);
+                const typedName = ipListName.trim() || DEFAULT_LIST_NAME;
+                const existing = allLists.find((l) => l.name === typedName);
                 return (
                   <div style={{ marginBottom: 12, fontSize: 10.5, color: T.textMute }}>
-                    {liveMatches.length > 0 ? (
+                    {existing ? (
                       <div style={{
                         background: T.panel, borderRadius: 5, border: `1px solid ${T.border}`,
-                        padding: "6px 9px", marginBottom: 4,
+                        padding: "6px 9px", display: "flex", justifyContent: "space-between",
+                        fontFamily: "'JetBrains Mono',monospace",
                       }}>
-                        {liveMatches.map((l) => (
-                          <div key={l.id} style={{ display: "flex", justifyContent: "space-between", fontFamily: "'JetBrains Mono',monospace" }}>
-                            <span style={{ color: T.text }}>{l.name}</span>
-                            <span style={{ color: T.textFaint }}>{l.numItems.toLocaleString()} items</span>
-                          </div>
-                        ))}
+                        <span style={{ color: T.text }}>{existing.name}</span>
+                        <span style={{ color: T.textFaint }}>{existing.numItems.toLocaleString()} items (existing — will be reused)</span>
                       </div>
                     ) : (
-                      <div style={{ marginBottom: 4 }}>No existing list matches this prefix yet.</div>
+                      <div>No list named <code>{typedName}</code> exists yet — create it in the IP List section below before installing.</div>
                     )}
-                    <div>
-                      Next sequential name available: <code>{typedPrefix}{suggestedSuffix}</code>
-                    </div>
                   </div>
                 );
               })()}
@@ -409,13 +422,52 @@ function L3WorkerSection({
           )}
 
           {progress.length > 0 && <ProgressLog messages={progress} />}
+
+          {!loading && (
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: `1px solid ${T.border}` }}>
+              <button
+                onClick={handleRunCheck}
+                disabled={runningCheck || !accountId}
+                style={{
+                  padding: "6px 12px", borderRadius: 5,
+                  border: `1px solid ${T.border}`, background: T.surface,
+                  color: T.textMid, fontSize: 11, fontWeight: 700,
+                  cursor: runningCheck ? "not-allowed" : "pointer", fontFamily: "inherit",
+                  display: "flex", alignItems: "center", gap: 6, marginBottom: 10,
+                }}
+              >
+                {runningCheck && <Spinner size={9} />}
+                {runningCheck ? "Running…" : "Run consistency check"}
+              </button>
+
+              {checkResult && (
+                <div style={{
+                  borderRadius: 5, border: `1px solid ${T.border}`, background: T.panel,
+                  padding: "8px 12px", fontSize: 11,
+                }}>
+                  {checkResult.checks.map((ch, i) => (
+                    <div key={i} style={{
+                      display: "flex", alignItems: "flex-start", gap: 6, marginBottom: 4,
+                      color: ch.pass ? T.green : T.red,
+                    }}>
+                      <span style={{ flexShrink: 0 }}>{ch.pass ? "✓" : "✗"}</span>
+                      <span>
+                        <span style={{ color: T.text }}>{ch.name}</span>
+                        {ch.detail && <span style={{ color: T.textMute }}> — {ch.detail}</span>}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {showUninstallConfirm && (
         <SimpleConfirmDialog
           title="Uninstall L3 Worker"
-          note="Removes the L3 sync worker, its dedicated KV namespace and its D1 database. Any Cloudflare IP Lists matching your prefix are left exactly as they are — it's up to you to decide what to do with them (keep, reuse, or delete manually)."
+          note="Removes the L3 sync worker and its dedicated KV namespace. The Cloudflare IP List it was managing is left exactly as it is — it's up to you to decide what to do with it (keep, reuse, or delete manually)."
           action="Uninstall"
           onConfirm={handleUninstall}
           onCancel={() => setShowUninstallConfirm(false)}
@@ -425,323 +477,13 @@ function L3WorkerSection({
       {showUninstallDonePopin && (
         <SimpleConfirmDialog
           title="L3 Worker uninstalled"
-          note="The L3 worker, its KV namespace and D1 database were removed. Any IP Lists matching your prefix were left untouched — it's up to you to decide what to do with them (keep, reuse, or delete manually)."
+          note="The L3 worker and its KV namespace were removed. The IP List it was managing was left untouched — it's up to you to decide what to do with it (keep, reuse, or delete manually)."
           action="OK"
           destructive={false}
           onConfirm={() => setShowUninstallDonePopin(false)}
           onCancel={() => setShowUninstallDonePopin(false)}
         />
       )}
-    </div>
-  );
-}
-
-// ─── IP Lists & D1 section ───────────────────────────────────────────────────
-
-function IpListsAndD1Section({
-  status, loading, token, accountId, onRefresh,
-}: {
-  status: L3AccountStatus | null;
-  loading: boolean;
-  token: string;
-  accountId: string | null;
-  onRefresh: () => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [activatingD1, setActivatingD1] = useState(false);
-  const [d1Error, setD1Error] = useState<string | null>(null);
-  const [showAllLists, setShowAllLists] = useState(false);
-  const [newListSuffix, setNewListSuffix] = useState("default");
-  const [creatingList, setCreatingList] = useState(false);
-  const [createListError, setCreateListError] = useState<string | null>(null);
-  const [checkResult, setCheckResult] = useState<ConsistencyCheckResult | null>(null);
-  const [runningCheck, setRunningCheck] = useState(false);
-
-  const prefix = status?.ipListPrefix ?? DEFAULT_PREFIX;
-
-  async function handleRefresh() {
-    setRefreshing(true);
-    try { onRefresh(); } finally { setRefreshing(false); }
-  }
-
-  async function handleActivateD1() {
-    if (!accountId) return;
-    setActivatingD1(true);
-    setD1Error(null);
-    try {
-      const res = await fetch("/l3-activate-d1", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ accountId }),
-      });
-      const data = await res.json() as { ok?: boolean; error?: string };
-      if (!res.ok || !data.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      onRefresh();
-    } catch (err: unknown) {
-      setD1Error(err instanceof Error ? err.message : "Failed to activate D1");
-    } finally {
-      setActivatingD1(false);
-    }
-  }
-
-  async function handleCreateList() {
-    if (!accountId || !newListSuffix.trim()) return;
-    const name = `${prefix}${newListSuffix.trim()}`;
-    if (!/^[a-z0-9_]+$/.test(name)) {
-      setCreateListError("List name must contain only lowercase letters, digits and underscores");
-      return;
-    }
-    setCreatingList(true);
-    setCreateListError(null);
-    try {
-      const res = await fetch("/l3-ip-lists", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ accountId, name }),
-      });
-      const data = await res.json() as { ok?: boolean; error?: string };
-      if (!res.ok || !data.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      onRefresh();
-    } catch (err: unknown) {
-      setCreateListError(err instanceof Error ? err.message : "Failed to create list");
-    } finally {
-      setCreatingList(false);
-    }
-  }
-
-  async function handleRunCheck() {
-    if (!accountId) return;
-    setRunningCheck(true);
-    setCheckResult(null);
-    try {
-      const res = await fetch(`/l3-consistency-check?accountId=${encodeURIComponent(accountId)}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json() as ConsistencyCheckResult & { error?: string };
-      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      setCheckResult(data);
-    } catch (err: unknown) {
-      setCheckResult({ ok: false, checks: [{ name: "Consistency check", pass: false, detail: err instanceof Error ? err.message : "Failed" }] });
-    } finally {
-      setRunningCheck(false);
-    }
-  }
-
-  const d1Active = status?.d1DatabaseId !== null && status?.d1TableExists === true;
-  const allLists = status?.allLists ?? [];
-  const matchingLists = status?.matchingLists ?? [];
-
-  return (
-    <div style={{ borderBottom: `1px solid ${T.border}` }}>
-      <SectionHeader step={2} title="IP Lists & D1" open={open} onToggle={() => setOpen((o) => !o)} />
-
-      <div style={{
-        overflow: "hidden",
-        maxHeight: open ? "900px" : "0px",
-        transition: open ? "max-height 0.3s ease" : "max-height 0.2s ease",
-      }}>
-        <div style={{ padding: "2px 18px 18px" }}>
-
-          {/* Firewall-rule gap callout */}
-          <div style={{
-            padding: "9px 12px", borderRadius: 5, marginBottom: 14,
-            background: T.orangeBg, border: `1px solid ${T.orangeBd}`,
-            fontSize: 11, color: T.textMid, lineHeight: 1.55,
-          }}>
-            CrowdSec fills these lists automatically. You still need to create a firewall rule in your
-            Cloudflare dashboard (Security → WAF → Custom rules) that blocks traffic matching them —
-            this installer does not do that part. See the Help tab for details.
-          </div>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
-            <button
-              onClick={handleRefresh}
-              disabled={refreshing || loading || !accountId}
-              style={{
-                padding: "4px 10px", borderRadius: 4,
-                border: `1px solid ${T.border}`, background: "transparent",
-                color: T.textMute, fontSize: 10, fontWeight: 700,
-                cursor: refreshing ? "not-allowed" : "pointer", fontFamily: "inherit",
-                display: "flex", alignItems: "center", gap: 5,
-              }}
-            >
-              {refreshing && <Spinner size={9} />}
-              Refresh
-            </button>
-          </div>
-
-          {/* D1 status */}
-          <div style={{ marginBottom: 16 }}>
-            <label style={{ ...labelStyle, display: "block", marginBottom: 6 }}>D1 Database</label>
-            {loading ? (
-              <Spinner size={10} color={T.orange} />
-            ) : (
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <span style={{
-                  fontSize: 11, fontWeight: 700,
-                  color: d1Active ? T.green : T.textMute,
-                }}>
-                  {d1Active ? "✓ Active" : "Not yet activated"}
-                </span>
-                {!d1Active && (
-                  <button
-                    onClick={handleActivateD1}
-                    disabled={activatingD1 || !accountId}
-                    style={{
-                      padding: "4px 11px", borderRadius: 4,
-                      border: `1px solid ${T.orangeBd}`, background: T.orangeBg,
-                      color: T.orangeDk, fontSize: 10.5, fontWeight: 700,
-                      cursor: activatingD1 ? "not-allowed" : "pointer", fontFamily: "inherit",
-                      display: "flex", alignItems: "center", gap: 6,
-                    }}
-                  >
-                    {activatingD1 && <Spinner size={9} color={T.orangeDk} />}
-                    {activatingD1 ? "Activating…" : "Activate D1"}
-                  </button>
-                )}
-              </div>
-            )}
-            {d1Error && <div style={{ fontSize: 11, color: T.red, marginTop: 6 }}>✗ {d1Error}</div>}
-          </div>
-
-          {/* IP Lists */}
-          <div style={{ marginBottom: 16 }}>
-            <label style={{ ...labelStyle, display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
-              IP Lists matching prefix <code>{prefix}</code>
-              <span
-                onClick={() => setShowAllLists((v) => !v)}
-                title="Show all IP Lists on this account"
-                style={{
-                  cursor: "pointer", fontSize: 11, color: T.textMute,
-                  display: "inline-flex", alignItems: "center", gap: 2,
-                }}
-              >
-                🔍 {allLists.length}
-              </span>
-            </label>
-
-            {loading ? (
-              <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", color: T.textMute, fontSize: 11 }}>
-                <Spinner size={10} color={T.orange} />
-                Checking…
-              </div>
-            ) : (
-              <>
-                {showAllLists && (
-                  <div style={{
-                    background: T.panel, borderRadius: 5, border: `1px solid ${T.border}`,
-                    marginBottom: 8,
-                  }}>
-                    <div style={{ padding: "6px 11px", fontSize: 10, color: T.textFaint, borderBottom: `1px solid ${T.border}` }}>
-                      All IP Lists on this account ({allLists.length})
-                    </div>
-                    {allLists.length === 0 ? (
-                      <div style={{ padding: "6px 11px", fontSize: 11, color: T.textFaint }}>No IP Lists exist yet.</div>
-                    ) : allLists.map((l, i) => (
-                      <div key={l.id} style={{
-                        padding: "6px 11px", fontSize: 11.5, display: "flex", justifyContent: "space-between",
-                        fontFamily: "'JetBrains Mono',monospace",
-                        color: l.name.startsWith(prefix) ? T.text : T.textFaint,
-                        borderBottom: i < allLists.length - 1 ? `1px solid ${T.border}` : "none",
-                      }}>
-                        <span>{l.name}</span>
-                        <span style={{ color: T.textFaint }}>{l.numItems.toLocaleString()} items</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {matchingLists.length === 0 ? (
-                  <div style={{
-                    padding: "9px 12px", borderRadius: 5, marginBottom: 8,
-                    background: T.orangeBg, border: `1px solid ${T.orangeBd}`,
-                    fontSize: 11, color: T.textMid,
-                  }}>
-                    <div style={{ marginBottom: 8 }}>No list found matching prefix <code>{prefix}</code>.</div>
-                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                      <span style={{ fontSize: 11, fontFamily: "'JetBrains Mono',monospace", color: T.textMute }}>{prefix}</span>
-                      <input
-                        value={newListSuffix}
-                        onChange={(e) => setNewListSuffix((e.target as HTMLInputElement).value)}
-                        style={{ ...inputStyle, width: 120, padding: "5px 8px" }}
-                      />
-                      <button
-                        onClick={handleCreateList}
-                        disabled={creatingList || !newListSuffix.trim()}
-                        style={{
-                          padding: "5px 11px", borderRadius: 4, border: "none",
-                          background: T.orange, color: "#fff",
-                          fontSize: 10.5, fontWeight: 700,
-                          cursor: creatingList ? "not-allowed" : "pointer", fontFamily: "inherit",
-                          display: "flex", alignItems: "center", gap: 6,
-                        }}
-                      >
-                        {creatingList && <Spinner size={9} color="#fff" />}
-                        Create
-                      </button>
-                    </div>
-                    {createListError && <div style={{ fontSize: 11, color: T.red, marginTop: 6 }}>✗ {createListError}</div>}
-                  </div>
-                ) : (
-                  <div style={{
-                    background: T.panel, borderRadius: 5, border: `1px solid ${T.border}`,
-                  }}>
-                    {matchingLists.map((l, i) => (
-                      <div key={l.id} style={{
-                        padding: "6px 11px", fontSize: 11.5, display: "flex", justifyContent: "space-between",
-                        fontFamily: "'JetBrains Mono',monospace", color: T.text,
-                        borderBottom: i < matchingLists.length - 1 ? `1px solid ${T.border}` : "none",
-                      }}>
-                        <span>{l.name}</span>
-                        <span style={{ color: T.textFaint }}>{l.numItems.toLocaleString()} items</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-
-          {/* Consistency check */}
-          <div>
-            <button
-              onClick={handleRunCheck}
-              disabled={runningCheck || !accountId}
-              style={{
-                padding: "6px 12px", borderRadius: 5,
-                border: `1px solid ${T.border}`, background: T.surface,
-                color: T.textMid, fontSize: 11, fontWeight: 700,
-                cursor: runningCheck ? "not-allowed" : "pointer", fontFamily: "inherit",
-                display: "flex", alignItems: "center", gap: 6, marginBottom: 10,
-              }}
-            >
-              {runningCheck && <Spinner size={9} />}
-              {runningCheck ? "Running…" : "Run consistency check"}
-            </button>
-
-            {checkResult && (
-              <div style={{
-                borderRadius: 5, border: `1px solid ${T.border}`, background: T.panel,
-                padding: "8px 12px", fontSize: 11,
-              }}>
-                {checkResult.checks.map((ch, i) => (
-                  <div key={i} style={{
-                    display: "flex", alignItems: "flex-start", gap: 6, marginBottom: 4,
-                    color: ch.pass ? T.green : T.red,
-                  }}>
-                    <span style={{ flexShrink: 0 }}>{ch.pass ? "✓" : "✗"}</span>
-                    <span>
-                      <span style={{ color: T.text }}>{ch.name}</span>
-                      {ch.detail && <span style={{ color: T.textMute }}> — {ch.detail}</span>}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
     </div>
   );
 }
@@ -770,11 +512,8 @@ export function Layer3Tab({ token, tokenValid }: { token: string; tokenValid: bo
 
   return (
     <>
+      <ExperimentalWarningBanner />
       <L3WorkerSection
-        status={status} loading={loading} token={token}
-        accountId={status?.accountId ?? null} onRefresh={refresh}
-      />
-      <IpListsAndD1Section
         status={status} loading={loading} token={token}
         accountId={status?.accountId ?? null} onRefresh={refresh}
       />

@@ -7,7 +7,7 @@ import {
   type ZoneState,
 } from './types.js';
 import { isNotFoundError } from './client.js';
-import { getMainWorkerScript, getDecisionsSyncWorkerScript } from '../../../workers/assets/workers/index.js';
+import { getMainWorkerScript, getKvSyncWorkerScript, getIpListsSyncWorkerScript } from '../../../workers/assets/workers/index.js';
 
 // Type for worker bindings
 type WorkerBinding =
@@ -15,7 +15,6 @@ type WorkerBinding =
   | { type: 'analytics_engine'; name: string; dataset: string }
   | { type: 'plain_text'; name: string; text: string }
   | { type: 'secret_text'; name: string; text: string }
-  | { type: 'd1'; name: string; id: string }
   | { type: 'inherit'; name: string };
 
 /**
@@ -139,7 +138,7 @@ export async function uploadDecisionsSyncWorker(
 
   // Create worker file with ES module content type
   const workerFile = await toFile(
-    new Blob([getDecisionsSyncWorkerScript()], { type: 'application/javascript+module' }),
+    new Blob([getKvSyncWorkerScript()], { type: 'application/javascript+module' }),
     'worker.js',
     { type: 'application/javascript+module' }
   );
@@ -198,19 +197,20 @@ export async function updateSyncWorkerCredentials(
 }
 
 /**
- * Build the full binding set for the Layer 3 (IP Lists) sync worker. Shared
+ * Build the full binding set for the Layer 3/4 (IP Lists) sync worker. Shared
  * between upload and settings-update since scriptAndVersionSettings.edit
- * replaces ALL bindings at once.
+ * replaces ALL bindings at once. No D1 binding — this worker (
+ * ip-lists-sync-worker.js) keeps all its state (sync lock, warmed-up flag,
+ * backoff timers) in KV only.
  */
 function buildL3Bindings(
   accountId: string,
   kvNamespaceId: string,
-  d1DatabaseId: string,
   lapiUrl: string,
   lapiKey: string,
   cfApiToken: string,
-  ipListPrefix: string,
-  ipListBatchSize: number,
+  ipListName: string,
+  ipListMaxItemsPerList: number,
 ): WorkerBinding[] {
   return [
     { type: 'kv_namespace', name: L3_BINDING_NAMES.KV_BINDING, namespace_id: kvNamespaceId },
@@ -218,15 +218,13 @@ function buildL3Bindings(
     { type: 'secret_text', name: 'LAPI_KEY', text: lapiKey },
     { type: 'plain_text', name: 'CF_ACCOUNT_ID', text: accountId },
     { type: 'secret_text', name: 'CF_API_TOKEN', text: cfApiToken },
-    { type: 'plain_text', name: L3_BINDING_NAMES.SYNC_MODE_FLAG, text: 'true' },
-    { type: 'd1', name: L3_BINDING_NAMES.D1_BINDING, id: d1DatabaseId },
-    { type: 'plain_text', name: L3_BINDING_NAMES.IP_LIST_PREFIX, text: ipListPrefix },
-    { type: 'plain_text', name: L3_BINDING_NAMES.IP_LIST_BATCH_SIZE, text: String(ipListBatchSize) },
+    { type: 'plain_text', name: L3_BINDING_NAMES.IP_LIST_NAME, text: ipListName },
+    { type: 'plain_text', name: L3_BINDING_NAMES.IP_LIST_MAX_ITEMS_PER_LIST, text: String(ipListMaxItemsPerList) },
   ];
 }
 
 /**
- * Upload the Layer 3 (IP Lists) decisions sync worker. Independent script
+ * Upload the Layer 3/4 (IP Lists) decisions sync worker. Independent script
  * from the Layer 7 sync worker — see RESOURCE_NAMES.L3_SYNC_WORKER.
  */
 export async function uploadL3SyncWorker(
@@ -234,19 +232,18 @@ export async function uploadL3SyncWorker(
   accountId: string,
   scriptName: string,
   kvNamespaceId: string,
-  d1DatabaseId: string,
   lapiUrl: string,
   lapiKey: string,
   cfApiToken: string,
-  ipListPrefix: string,
-  ipListBatchSize: number,
+  ipListName: string,
+  ipListMaxItemsPerList: number,
 ): Promise<void> {
   const bindings = buildL3Bindings(
-    accountId, kvNamespaceId, d1DatabaseId, lapiUrl, lapiKey, cfApiToken, ipListPrefix, ipListBatchSize,
+    accountId, kvNamespaceId, lapiUrl, lapiKey, cfApiToken, ipListName, ipListMaxItemsPerList,
   );
 
   const workerFile = await toFile(
-    new Blob([getDecisionsSyncWorkerScript()], { type: 'application/javascript+module' }),
+    new Blob([getIpListsSyncWorkerScript()], { type: 'application/javascript+module' }),
     'worker.js',
     { type: 'application/javascript+module' }
   );
@@ -263,8 +260,8 @@ export async function uploadL3SyncWorker(
 }
 
 /**
- * Update settings (LAPI url/key, list prefix, batch size) on an
- * already-deployed Layer 3 sync worker without re-uploading the script.
+ * Update settings (LAPI url/key, list name, max items per list) on an
+ * already-deployed Layer 3/4 sync worker without re-uploading the script.
  * Returns false if the worker does not exist.
  *
  * NOTE: scriptAndVersionSettings.edit replaces ALL bindings in one call, so
@@ -276,9 +273,8 @@ export async function updateL3SyncWorkerSettings(
   client: CloudflareClient,
   accountId: string,
   kvNamespaceId: string,
-  d1DatabaseId: string,
   cfApiToken: string,
-  changes: { lapiUrl?: string; lapiKey?: string; ipListPrefix?: string; ipListBatchSize?: number },
+  changes: { lapiUrl?: string; lapiKey?: string; ipListName?: string; ipListMaxItemsPerList?: number },
 ): Promise<boolean> {
   try {
     await client.workers.scripts.scriptAndVersionSettings.edit(RESOURCE_NAMES.L3_SYNC_WORKER, {
@@ -294,14 +290,12 @@ export async function updateL3SyncWorkerSettings(
             : { type: 'inherit', name: 'LAPI_KEY' },
           { type: 'plain_text', name: 'CF_ACCOUNT_ID', text: accountId },
           { type: 'secret_text', name: 'CF_API_TOKEN', text: cfApiToken },
-          { type: 'plain_text', name: L3_BINDING_NAMES.SYNC_MODE_FLAG, text: 'true' },
-          { type: 'd1', name: L3_BINDING_NAMES.D1_BINDING, id: d1DatabaseId },
-          changes.ipListPrefix !== undefined
-            ? { type: 'plain_text', name: L3_BINDING_NAMES.IP_LIST_PREFIX, text: changes.ipListPrefix }
-            : { type: 'inherit', name: L3_BINDING_NAMES.IP_LIST_PREFIX },
-          changes.ipListBatchSize !== undefined
-            ? { type: 'plain_text', name: L3_BINDING_NAMES.IP_LIST_BATCH_SIZE, text: String(changes.ipListBatchSize) }
-            : { type: 'inherit', name: L3_BINDING_NAMES.IP_LIST_BATCH_SIZE },
+          changes.ipListName !== undefined
+            ? { type: 'plain_text', name: L3_BINDING_NAMES.IP_LIST_NAME, text: changes.ipListName }
+            : { type: 'inherit', name: L3_BINDING_NAMES.IP_LIST_NAME },
+          changes.ipListMaxItemsPerList !== undefined
+            ? { type: 'plain_text', name: L3_BINDING_NAMES.IP_LIST_MAX_ITEMS_PER_LIST, text: String(changes.ipListMaxItemsPerList) }
+            : { type: 'inherit', name: L3_BINDING_NAMES.IP_LIST_MAX_ITEMS_PER_LIST },
         ],
       },
     });

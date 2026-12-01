@@ -58,21 +58,27 @@ export function HelpTab() {
       <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginBottom: 10 }}>
         Practical hints
       </div>
-      <Callout tone="blue">
-        <strong>List prefix</strong> — lets the sync worker auto-discover which of your account's IP Lists
-        it's allowed to manage (any IP-kind list whose name starts with the prefix). This lets Layer 3
-        coexist with other, unrelated lists you manage by hand.
+      <Callout>
+        <strong>⚠ Experimental.</strong> Layer 3/4 support is new. Cloudflare's IP Lists API has its own
+        rate limits (an item-modification quota per time window, plus general API request limits) — watch
+        your Cloudflare dashboard for 429 responses and keep the max-items setting conservative, especially
+        on a free-tier account.
       </Callout>
       <Callout tone="blue">
-        <strong>Batch size</strong> — a higher batch size means more IPs are processed per sync tick, which
-        means more D1 reads/writes and more Cloudflare API calls per tick. The default (10000) is a safe
-        starting point; if you're on a paying Cloudflare account you can raise it (e.g. to 200000) for faster
-        catch-up, but watch out for free-tier D1/API rate limits if you do.
+        <strong>IP List name</strong> — the sync worker manages exactly one Cloudflare IP List, resolved by
+        its exact name (default <code>cs_list</code>). Unlike Layer 7, there's no prefix-based discovery —
+        pick a name that doesn't collide with any other list you manage by hand.
+      </Callout>
+      <Callout tone="blue">
+        <strong>Max items per list</strong> — an upper bound on how many IPs the worker will push into the
+        list. The default (10000) is a conservative starting point; raising it increases how many
+        item-modifications a sync tick can use against Cloudflare's rate limit, so only raise it once you've
+        confirmed your account has headroom (watch for 429s after any change).
       </Callout>
       <Callout tone="blue">
         <strong>Why no zone list on the Layer 3 tab?</strong> — the Layer 3 sync worker runs account-wide on a
-        cron trigger; it has no per-zone Worker Route the way Layer 7 does. IP Lists are account-scoped
-        resources, so which zone(s) end up protected depends entirely on where you attach your own firewall
+        cron trigger; it has no per-zone Worker Route the way Layer 7 does. The IP List is an account-scoped
+        resource, so which zone(s) end up protected depends entirely on where you attach your own firewall
         rule — outside this installer's control.
       </Callout>
     </div>

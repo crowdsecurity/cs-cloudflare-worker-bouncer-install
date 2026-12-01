@@ -20,6 +20,25 @@ export async function listAllIpLists(
 }
 
 /**
+ * Find the single Cloudflare IP List matching an exact name (mirrors the
+ * L3 sync worker's own resolveManagedList/findIpListByName logic — it
+ * manages exactly one list, resolved by exact name match, not a prefix).
+ * Returns null if no such list exists.
+ */
+export async function findIpListByExactName(
+  client: CloudflareClient,
+  accountId: string,
+  name: string,
+): Promise<IpListInfo | null> {
+  for await (const list of client.rules.lists.list({ account_id: accountId })) {
+    if (list.kind === 'ip' && list.name === name) {
+      return { id: list.id, name: list.name, numItems: list.num_items };
+    }
+  }
+  return null;
+}
+
+/**
  * Create a new Cloudflare IP List.
  */
 export async function createIpList(

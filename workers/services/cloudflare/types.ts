@@ -63,22 +63,20 @@ export const RESOURCE_NAMES = {
   BAN_TEMPLATE_KEY: 'BAN_TEMPLATE',
   TURNSTILE_CONFIG_KEY: 'TURNSTILE_CONFIG',
 
-  // Layer 3 (IP Lists) resources — independent from the Layer 7 stack above
+  // Layer 3 (IP Lists) resources — independent from the Layer 7 stack above.
+  // No D1 database: this worker (ip-lists-sync-worker.js) is KV-only.
   L3_SYNC_WORKER: 'crowdsec-decisions-l3-sync-worker',
   L3_KV_NAMESPACE: 'CROWDSECCFBOUNCERNS-L3',
-  L3_D1_DATABASE: 'crowdsec-bouncer',
 } as const;
 
-// JS binding variable names the L3 sync worker bundle expects (hardcoded in
+// JS binding variable names the L3 sync worker script expects (hardcoded in
 // its code, not configurable). The KV binding intentionally shares its name
 // with the L7 worker's KV binding — they're different Cloudflare resources
 // bound to two different worker scripts, so there's no collision.
 export const L3_BINDING_NAMES = {
   KV_BINDING: 'CROWDSECCFBOUNCERNS',
-  D1_BINDING: 'LIST_STATE_DB',
-  SYNC_MODE_FLAG: 'SYNC_TO_LIST_NOT_KV',
-  IP_LIST_PREFIX: 'IP_LIST_PREFIX',
-  IP_LIST_BATCH_SIZE: 'IP_LIST_BATCH_SIZE',
+  IP_LIST_NAME: 'IP_LIST_NAME',
+  IP_LIST_MAX_ITEMS_PER_LIST: 'IP_LIST_MAX_ITEMS_PER_LIST',
 } as const;
 
 // Default values
@@ -93,9 +91,11 @@ export const DEFAULTS = {
   },
 
   // Layer 3 defaults (installer UI defaults — the worker's own internal
-  // fallback for batch size, 1000, only applies if the binding is absent)
-  IP_LIST_PREFIX: 'crowdsec_',
-  IP_LIST_BATCH_SIZE: 10000,
+  // fallback for max items per list, 300000, only applies if the binding
+  // is absent; this default is intentionally much lower so a fresh install
+  // doesn't immediately risk the account's item-modifications quota)
+  IP_LIST_NAME: 'cs_list',
+  IP_LIST_MAX_ITEMS_PER_LIST: 10000,
 } as const;
 
 // Type for the Cloudflare client

@@ -28,14 +28,7 @@ import {
 	createTurnstileWidgetForDomain,
 	deleteTurnstileWidgetForDomain,
 } from "./services/cloudflare/turnstile.js";
-import {
-	createD1Database,
-	findD1Database,
-	runMigration,
-	checkIpListStateTableExists,
-	findAndDeleteD1Database,
-} from "./services/cloudflare/d1.js";
-import { listAllIpLists, createIpList } from "./services/cloudflare/ip-lists.js";
+import { listAllIpLists, createIpList, findIpListByExactName } from "./services/cloudflare/ip-lists.js";
 import type { L3AccountStatus, ConsistencyCheckResult } from "./services/cloudflare/l3-status.js";
 import { RESOURCE_NAMES, DEFAULTS, L3_BINDING_NAMES, type ZoneState, type CloudflareClient } from "./services/cloudflare/types.js";
 
@@ -194,19 +187,20 @@ async function cleanupLegacyD1(
 }
 
 /**
- * Full L3 install: wipes any existing L3 infra on this account, then creates
- * a dedicated KV namespace, activates D1 (creating + migrating if needed),
- * uploads the L3 sync worker, and sets up its cron trigger. Does NOT create
- * any Cloudflare IP List — that's a separate, explicit user action since the
- * list name/prefix choice is the user's to make.
+ * Full L3/4 install: wipes any existing L3 infra on this account, then
+ * creates a dedicated KV namespace, uploads the L3 sync worker, and sets up
+ * its cron trigger. Does NOT create the Cloudflare IP List itself — that's a
+ * separate, explicit user action since the list name choice is the user's
+ * to make (the worker errors out with a backoff if the named list doesn't
+ * exist yet, rather than auto-creating it).
  */
 async function installL3Worker(
 	client: CloudflareClient,
 	accountId: string,
 	crowdsecApiUrl: string,
 	crowdsecApiKey: string,
-	ipListPrefix: string,
-	ipListBatchSize: number,
+	ipListName: string,
+	ipListMaxItemsPerList: number,
 	apiToken: string,
 	progress: Progress,
 ): Promise<void> {
@@ -218,17 +212,11 @@ async function installL3Worker(
 	const kvNamespaceId = await createKVNamespace(client, accountId, RESOURCE_NAMES.L3_KV_NAMESPACE);
 	progress("L3 KV namespace created", "success");
 
-	progress("Activating D1 database", "info");
-	let d1DatabaseId = await findD1Database(client, accountId, RESOURCE_NAMES.L3_D1_DATABASE);
-	if (!d1DatabaseId) d1DatabaseId = await createD1Database(client, accountId, RESOURCE_NAMES.L3_D1_DATABASE);
-	await runMigration(client, accountId, d1DatabaseId);
-	progress("D1 database ready", "success");
-
 	progress("Uploading L3 sync worker", "info");
 	await uploadL3SyncWorker(
 		client, accountId, RESOURCE_NAMES.L3_SYNC_WORKER,
-		kvNamespaceId, d1DatabaseId, crowdsecApiUrl, crowdsecApiKey, apiToken,
-		ipListPrefix, ipListBatchSize,
+		kvNamespaceId, crowdsecApiUrl, crowdsecApiKey, apiToken,
+		ipListName, ipListMaxItemsPerList,
 	);
 	progress("L3 sync worker uploaded", "success");
 
@@ -238,10 +226,10 @@ async function installL3Worker(
 }
 
 /**
- * Uninstall the L3 worker, its dedicated KV namespace, and its D1 database.
- * Cloudflare IP Lists matching the configured prefix are deliberately left
- * untouched — they may still be referenced by a firewall rule the user
- * created manually, and deleting them here could silently break it.
+ * Uninstall the L3 worker and its dedicated KV namespace. The Cloudflare IP
+ * List it was managing is deliberately left untouched — it may still be
+ * referenced by a firewall rule the user created manually, and deleting it
+ * here could silently break that rule.
  */
 async function uninstallL3Worker(
 	client: CloudflareClient,
@@ -255,10 +243,6 @@ async function uninstallL3Worker(
 	progress("Removing L3 KV namespace", "info");
 	await findAndDeleteKVNamespace(client, accountId, RESOURCE_NAMES.L3_KV_NAMESPACE);
 	progress("L3 KV namespace removed", "success");
-
-	progress("Removing L3 D1 database", "info");
-	await findAndDeleteD1Database(client, accountId, RESOURCE_NAMES.L3_D1_DATABASE);
-	progress("L3 D1 database removed", "success");
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -461,7 +445,7 @@ app.get("/worker-settings", async (c) => {
 async function readL3WorkerBindings(
 	client: CloudflareClient,
 	accountId: string,
-): Promise<{ lapiUrl: string | null; ipListPrefix: string; ipListBatchSize: number } | null> {
+): Promise<{ lapiUrl: string | null; ipListName: string; ipListMaxItemsPerList: number } | null> {
 	try {
 		const settings = await client.workers.scripts.scriptAndVersionSettings.get(
 			RESOURCE_NAMES.L3_SYNC_WORKER, { account_id: accountId },
@@ -470,8 +454,8 @@ async function readL3WorkerBindings(
 		const findText = (name: string) => bindings.find((b) => b.type === "plain_text" && b.name === name)?.text;
 		return {
 			lapiUrl: findText("LAPI_URL") ?? null,
-			ipListPrefix: findText(L3_BINDING_NAMES.IP_LIST_PREFIX) ?? DEFAULTS.IP_LIST_PREFIX,
-			ipListBatchSize: parseInt(findText(L3_BINDING_NAMES.IP_LIST_BATCH_SIZE) ?? "", 10) || DEFAULTS.IP_LIST_BATCH_SIZE,
+			ipListName: findText(L3_BINDING_NAMES.IP_LIST_NAME) ?? DEFAULTS.IP_LIST_NAME,
+			ipListMaxItemsPerList: parseInt(findText(L3_BINDING_NAMES.IP_LIST_MAX_ITEMS_PER_LIST) ?? "", 10) || DEFAULTS.IP_LIST_MAX_ITEMS_PER_LIST,
 		};
 	} catch {
 		return null;
@@ -479,11 +463,11 @@ async function readL3WorkerBindings(
 }
 
 /**
- * Build the full L3AccountStatus for one account. D1/KV/IP-Lists are always
+ * Build the full L3AccountStatus for one account. KV/IP-List are always
  * checked regardless of whether the sync worker itself is deployed yet —
- * D1 activation and list creation/discovery are both usable pre-install.
- * `deployed` is the caller's cheap worker-script-list check, passed in so
- * this doesn't re-issue that same scripts.list call.
+ * list creation/discovery is usable pre-install. `deployed` is the caller's
+ * cheap worker-script-list check, passed in so this doesn't re-issue that
+ * same scripts.list call.
  */
 async function buildL3AccountStatus(
 	client: CloudflareClient,
@@ -494,24 +478,20 @@ async function buildL3AccountStatus(
 	const workerBindings = deployed ? await readL3WorkerBindings(client, accountId) : null;
 
 	const kvNamespaceId = await findKVNamespace(client, accountId, RESOURCE_NAMES.L3_KV_NAMESPACE);
-	const d1DatabaseId = await findD1Database(client, accountId, RESOURCE_NAMES.L3_D1_DATABASE);
-	const d1TableExists = d1DatabaseId ? await checkIpListStateTableExists(client, accountId, d1DatabaseId) : null;
 
-	const ipListPrefix = workerBindings?.ipListPrefix ?? DEFAULTS.IP_LIST_PREFIX;
+	const ipListName = workerBindings?.ipListName ?? DEFAULTS.IP_LIST_NAME;
 	const allLists = await listAllIpLists(client, accountId);
-	const matchingLists = allLists.filter((l) => l.name.startsWith(ipListPrefix));
+	const managedList = allLists.find((l) => l.name === ipListName) ?? null;
 
 	return {
 		accountId,
 		accountName,
 		workerDeployed: workerBindings !== null,
 		kvNamespaceId,
-		d1DatabaseId,
-		d1TableExists,
 		lapiUrl: workerBindings?.lapiUrl ?? null,
-		ipListPrefix,
-		ipListBatchSize: workerBindings?.ipListBatchSize ?? DEFAULTS.IP_LIST_BATCH_SIZE,
-		matchingLists,
+		ipListName,
+		ipListMaxItemsPerList: workerBindings?.ipListMaxItemsPerList ?? DEFAULTS.IP_LIST_MAX_ITEMS_PER_LIST,
+		managedList,
 		allLists,
 	};
 }
@@ -567,20 +547,11 @@ app.get("/l3-consistency-check", async (c) => {
 				detail: status.kvNamespaceId ? undefined : "No KV namespace found for this account",
 			},
 			{
-				name: "D1 database bound and migrated",
-				pass: status.d1DatabaseId !== null && status.d1TableExists === true,
-				detail: !status.d1DatabaseId
-					? "D1 database not found — activate it first"
-					: status.d1TableExists !== true
-						? "ip_list_state table not found in the D1 database"
-						: undefined,
-			},
-			{
-				name: "At least one matching IP list exists",
-				pass: status.matchingLists.length > 0,
-				detail: status.matchingLists.length > 0
+				name: `IP List "${status.ipListName}" exists`,
+				pass: status.managedList !== null,
+				detail: status.managedList !== null
 					? undefined
-					: `No IP List found matching prefix "${status.ipListPrefix}" — create one before continuing`,
+					: `No IP List named "${status.ipListName}" found — create it before continuing`,
 			},
 		];
 
@@ -610,24 +581,6 @@ app.post("/l3-ip-lists", async (c) => {
 	}
 });
 
-app.post("/l3-activate-d1", async (c) => {
-	const token = extractToken(c.req.header("Authorization"));
-	if (!token) return c.json({ error: "Missing API Token" }, 401);
-
-	const body = await c.req.json<{ accountId: string }>();
-	if (!body.accountId) return c.json({ error: "Missing accountId" }, 400);
-
-	try {
-		const client = createCloudflareClient(token);
-		let databaseId = await findD1Database(client, body.accountId, RESOURCE_NAMES.L3_D1_DATABASE);
-		if (!databaseId) databaseId = await createD1Database(client, body.accountId, RESOURCE_NAMES.L3_D1_DATABASE);
-		await runMigration(client, body.accountId, databaseId);
-		return c.json({ ok: true, databaseId });
-	} catch (err: unknown) {
-		return c.json({ error: extractErrorMessage(err) }, 400);
-	}
-});
-
 app.patch("/l3-settings", async (c) => {
 	const token = extractToken(c.req.header("Authorization"));
 	if (!token) return c.json({ error: "Missing API Token" }, 401);
@@ -636,10 +589,10 @@ app.patch("/l3-settings", async (c) => {
 	// worker (see updateL3SyncWorkerSettings — unset fields are inherited
 	// unchanged from the worker's current version).
 	const body = await c.req.json<{
-		accountId: string; lapiUrl?: string; lapiKey?: string; ipListPrefix?: string; ipListBatchSize?: number;
+		accountId: string; lapiUrl?: string; lapiKey?: string; ipListName?: string; ipListMaxItemsPerList?: number;
 	}>();
 	const hasChange = body.lapiUrl !== undefined || body.lapiKey !== undefined
-		|| body.ipListPrefix !== undefined || body.ipListBatchSize !== undefined;
+		|| body.ipListName !== undefined || body.ipListMaxItemsPerList !== undefined;
 	if (!body.accountId || !hasChange) {
 		return c.json({ error: "Missing accountId, or nothing to update" }, 400);
 	}
@@ -650,12 +603,9 @@ app.patch("/l3-settings", async (c) => {
 		const kvId = await findKVNamespace(client, body.accountId, RESOURCE_NAMES.L3_KV_NAMESPACE);
 		if (!kvId) return c.json({ error: "L3 KV namespace not found — deploy first" }, 404);
 
-		const d1Id = await findD1Database(client, body.accountId, RESOURCE_NAMES.L3_D1_DATABASE);
-		if (!d1Id) return c.json({ error: "L3 D1 database not found — deploy first" }, 404);
-
-		const updated = await updateL3SyncWorkerSettings(client, body.accountId, kvId, d1Id, token, {
+		const updated = await updateL3SyncWorkerSettings(client, body.accountId, kvId, token, {
 			lapiUrl: body.lapiUrl, lapiKey: body.lapiKey,
-			ipListPrefix: body.ipListPrefix, ipListBatchSize: body.ipListBatchSize,
+			ipListName: body.ipListName, ipListMaxItemsPerList: body.ipListMaxItemsPerList,
 		});
 		if (!updated) return c.json({ error: "L3 sync worker not found — deploy first" }, 404);
 
@@ -676,7 +626,7 @@ type WsMessage =
 	| { op: "bind_zone";       token: string; zone: FrontendZone }
 	| { op: "unbind_zone";     token: string; zone: FrontendZone }
 	| { op: "uninstall_all";   token: string; accountId: string; zones: FrontendZone[] }
-	| { op: "install_l3_worker";   token: string; accountId: string; crowdsecApiUrl: string; crowdsecApiKey: string; ipListPrefix: string; ipListBatchSize: number }
+	| { op: "install_l3_worker";   token: string; accountId: string; crowdsecApiUrl: string; crowdsecApiKey: string; ipListName: string; ipListMaxItemsPerList: number }
 	| { op: "uninstall_l3_worker"; token: string; accountId: string };
 
 app.get("/ws", upgradeWebSocket(() => ({
@@ -715,7 +665,7 @@ app.get("/ws", upgradeWebSocket(() => ({
 				const client = createCloudflareClient(msg.token);
 				await installL3Worker(
 					client, msg.accountId, msg.crowdsecApiUrl, msg.crowdsecApiKey,
-					msg.ipListPrefix, msg.ipListBatchSize, msg.token, send,
+					msg.ipListName, msg.ipListMaxItemsPerList, msg.token, send,
 				);
 
 			} else if (msg.op === "uninstall_l3_worker") {
