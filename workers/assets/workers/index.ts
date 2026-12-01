@@ -4,7 +4,8 @@
  */
 
 import mainWorkerBundle from './main-worker-bundle.js?raw';
-import decisionsSyncWorkerBundle from './decisions-sync-worker-bundle.js?raw';
+import kvSyncWorkerScript from './kv-sync-worker.js?raw';
+import ipListsSyncWorkerScript from './ip-lists-sync-worker.js?raw';
 
 /**
  * Get the main bouncer worker script
@@ -19,13 +20,25 @@ export function getMainWorkerScript(): string {
 }
 
 /**
- * Get the decisions sync worker script
- * This worker syncs decisions from CrowdSec LAPI to Cloudflare KV on a cron schedule
+ * Get the Layer 7 decisions sync worker script (KV-backed).
+ * Syncs decisions from CrowdSec LAPI to Cloudflare KV on a cron schedule.
  *
  * Source: https://github.com/crowdsecurity/cs-cloudflare-worker-bouncer
- * The bundle is copied from: pkg/cloudflare/decisions-sync-worker/dist/main.js
  * To update: rebuild the Go repo and copy the new bundle here
  */
-export function getDecisionsSyncWorkerScript(): string {
-  return decisionsSyncWorkerBundle;
+export function getKvSyncWorkerScript(): string {
+  return kvSyncWorkerScript;
+}
+
+/**
+ * Get the Layer 3/4 decisions sync worker script (Cloudflare IP Lists-backed).
+ * Syncs decisions from CrowdSec LAPI into a single, exactly-named Cloudflare
+ * IP List on a cron schedule. No D1 dependency — state is KV-only (sync
+ * lock, warmed-up flag, backoff timers).
+ *
+ * Source: https://github.com/crowdsecurity/cs-cloudflare-worker-bouncer
+ * To update: rebuild the Go repo and copy the new bundle here
+ */
+export function getIpListsSyncWorkerScript(): string {
+  return ipListsSyncWorkerScript;
 }
